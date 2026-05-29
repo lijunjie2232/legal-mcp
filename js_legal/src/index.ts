@@ -49,6 +49,163 @@ const esClient = new Client({
 
 const INDEX_NAME = config.index.name;
 
+const ERA_MAP: Record<string, string> = {
+  "明治": "Meiji",
+  "meiji": "Meiji",
+  "大正": "Taisho",
+  "taisho": "Taisho",
+  "昭和": "Showa",
+  "showa": "Showa",
+  "平成": "Heisei",
+  "heisei": "Heisei",
+  "令和": "Reiwa",
+  "reiwa": "Reiwa",
+};
+
+const LAW_TYPE_MAP: Record<string, string> = {
+  "憲法": "Constitution",
+  "constitution": "Constitution",
+  "法律": "Act",
+  "act": "Act",
+  "政令": "CabinetOrder",
+  "cabinetorder": "CabinetOrder",
+  "cabinet_order": "CabinetOrder",
+  "勅令": "ImperialOrder",
+  "imperialorder": "ImperialOrder",
+  "imperial_order": "ImperialOrder",
+  "省令": "MinisterialOrdinance",
+  "府省令": "MinisterialOrdinance",
+  "ministerialordinance": "MinisterialOrdinance",
+  "ministerial_ordinance": "MinisterialOrdinance",
+  "規則": "Rule",
+  "rule": "Rule",
+  "その他": "Misc",
+  "misc": "Misc",
+};
+
+const CONTENT_SEARCH_FIELDS = [
+  "legal_content.article_caption^3",
+  "legal_content.article_title^2",
+  "legal_content.sentence^1.5",
+  "legal_content.enact_statement",
+  "legal_content.appdx_table_title",
+  "legal_content.fig_struct_title",
+];
+
+function normalizeEra(era?: string): string | undefined {
+  if (!era) return undefined;
+  const cleaned = era.trim();
+  if (!cleaned) return undefined;
+  return ERA_MAP[cleaned.toLowerCase()] ?? ERA_MAP[cleaned] ?? cleaned;
+}
+
+function normalizeLawType(lawType?: string): string | undefined {
+  if (!lawType) return undefined;
+  const cleaned = lawType.trim();
+  if (!cleaned) return undefined;
+  return LAW_TYPE_MAP[cleaned.toLowerCase()] ?? LAW_TYPE_MAP[cleaned] ?? cleaned;
+}
+
+function escapeWildcard(value: string): string {
+  return value.replace(/\\/g, "\\\\").replace(/\*/g, "\\*").replace(/\?/g, "\\?");
+}
+
+function stripHighlightTags(text: string): string {
+  return text.replace(/<em>/g, "").replace(/<\/em>/g, "");
+}
+
+function buildSearchBody(query: string, era?: string, lawType?: string): any {
+  const seen = new Set<string>();
+  const tokens: string[] = [];
+  for (const token of query.split(/[\s\u3000]+/)) {
+    if (token && !seen.has(token)) {
+      seen.add(token);
+      tokens.push(token);
+    }
+  }
+
+  const shouldClauses: any[] = [
+    // Exact keyword matches on law title / abbreviation / law number
+    { term: { "meta.LawTitle_Kanji": { value: query, boost: 15.0 } } },
+    { term: { "meta.LawTitle_Abbrev": { value: query, boost: 12.0 } } },
+    { term: { "meta.LawNum": { value: query, boost: 12.0 } } },
+    { term: { "meta.LawTitle_Kana": { value: query, boost: 10.0 } } },
+    // Full-text search on Kuromoji-analyzed legal content fields
+    {
+      multi_match: {
+        query,
+        fields: CONTENT_SEARCH_FIELDS,
+        type: "best_fields",
+        tie_breaker: 0.3,
+        minimum_should_match: "2<75%",
+      },
+    },
+    // Phrase proximity boost for multi-term legal concepts
+    {
+      multi_match: {
+        query,
+        fields: [
+          "legal_content.article_caption^4",
+          "legal_content.sentence^2",
+        ],
+        type: "phrase",
+        slop: 5,
+      },
+    },
+  ];
+
+  // Partial keyword matches on title/abbreviation/law number (keyword fields are not tokenized)
+  for (const token of tokens.slice(0, 5)) {
+    if (token.length >= 2) {
+      const pattern = `*${escapeWildcard(token)}*`;
+      shouldClauses.push(
+        { wildcard: { "meta.LawTitle_Kanji": { value: pattern, boost: 6.0 } } },
+        { wildcard: { "meta.LawTitle_Abbrev": { value: pattern, boost: 5.0 } } },
+        { wildcard: { "meta.LawTitle_Kana": { value: pattern, boost: 4.0 } } },
+        { wildcard: { "meta.LawNum": { value: pattern, boost: 4.0 } } }
+      );
+    }
+  }
+
+  const filters: any[] = [];
+  if (era) {
+    filters.push({ term: { "meta.Era": era } });
+  }
+  if (lawType) {
+    filters.push({ term: { "meta.LawType": lawType } });
+  }
+
+  return {
+    _source: { excludes: ["raw_full_json"] },
+    query: {
+      bool: {
+        should: shouldClauses,
+        minimum_should_match: 1,
+        filter: filters,
+      },
+    },
+    highlight: {
+      fields: {
+        "legal_content.sentence": {
+          fragment_size: 300,
+          number_of_fragments: 3,
+          no_match_size: 300,
+        },
+        "legal_content.article_caption": {
+          fragment_size: 150,
+          number_of_fragments: 3,
+        },
+        "legal_content.article_title": {
+          fragment_size: 150,
+          number_of_fragments: 2,
+        },
+      },
+      pre_tags: ["<em>"],
+      post_tags: ["</em>"],
+    },
+  };
+}
+
 class LegalMcpServer {
   private server: Server;
 
@@ -81,32 +238,55 @@ class LegalMcpServer {
       const tools = [
         {
           name: "search_laws",
-          description: "日本の法令データベースから、正式な条文や法律を検索します。専門的な法的根拠が必要な場合や、正確な法令名・条文を確認したい場合に使用してください。",
+          description:
+            "日本のe-Gov法令データベース（日本語・Kuromojiインデックス）から法令・条文を検索します。法的根拠や正確な法令名・条文を調べる際に使用してください。精度を高めるため：(1) ユーザー言語にかかわらず必ず日本語の法令用語・法令名で検索する、(2) 長い会話文ではなく簡潔なスペース区切りキーワードを使う（例：'労働基準法 解雇予告', '民法 賃貸借 敷金'）、(3) era・law_typeは明示的に必要な場合のみ指定する（eraは改正年ではなく制定時の元号であり、民法はMeiji、労働基準法はShowaです）。検索結果には法令ID・メタデータ・該当見出し・最大3件の本文抜粋が含まれます。全文が必要な場合は取得したlaw_idでget_law_by_idを呼び出してください。",
           inputSchema: {
             type: "object",
             properties: {
-              query: { type: "string", description: "検索キーワード（例：'憲法', '所得税法', '個人情報保護'）。自然言語での入力も可能です。" },
-              era: { type: "string", description: "日本の元号によるフィルタ（例：'昭和', '平成', '令和'）。" },
-              law_type: { type: "string", description: "法令の種類によるフィルタ（例：'Act'（法律）, 'CabinetOrder'（政令）, 'MinisterialOrdinance'（省令））。" },
-              limit: { type: "number", description: "取得する最大件数（デフォルトは5）。", default: 5 },
+              query: {
+                type: "string",
+                description:
+                  "日本語の法令用語・法令名・略称・法令番号による簡潔なスペース区切りキーワード（例：'日本国憲法', '労働基準法 解雇予告', '民法 損害賠償', '個人情報保護'）。長い会話文は避けてください。",
+              },
+              era: {
+                type: "string",
+                description:
+                  "制定時の元号による任意フィルタ。指定可能な値：'Meiji'（明治）, 'Taisho'（大正）, 'Showa'（昭和）, 'Heisei'（平成）, 'Reiwa'（令和）。現行法でも古い元号で登録されているため、明示的に必要な場合以外は省略してください。",
+              },
+              law_type: {
+                type: "string",
+                description:
+                  "法令種別による任意フィルタ。指定可能な値：'Constitution'（憲法）, 'Act'（法律）, 'CabinetOrder'（政令）, 'ImperialOrder'（勅令）, 'MinisterialOrdinance'（府省令）, 'Rule'（規則）, 'Misc'（その他）。明示的に必要な場合以外は省略してください。",
+              },
+              limit: {
+                type: "number",
+                description: "取得する最大件数（1〜20、デフォルトは5）。",
+                default: 5,
+              },
             },
             required: ["query"],
           },
         },
         {
           name: "get_law_by_id",
-          description: "指定された法令IDに基づいて、法令の全文または詳細な情報を取得します。特定の法律の正確な文言を確認する場合に最適です。",
+          description:
+            "search_lawsで取得した法令IDに基づいて、特定の日本の法令の全文およびメタデータを取得します。主要な法律は長文になるため、search_lawsで対象法令を特定した後に使用してください。",
           inputSchema: {
             type: "object",
             properties: {
-              law_id: { type: "string", description: "法令のユニークID（例：'101AC0000000001'）。" },
+              law_id: {
+                type: "string",
+                description:
+                  "search_lawsで取得した法令のユニークID（例：'419AC1000000051_20260521_504AC0000000048'）。",
+              },
             },
             required: ["law_id"],
           },
         },
         {
           name: "get_cluster_status",
-          description: "法令データベースの稼働状況を確認します。通常、ユーザーへの回答には使用しません。",
+          description:
+            "法令データベース（Elasticsearchクラスタ）の稼働状況とドキュメント数を確認する診断用ツールです。ユーザーへの法的回答には使用しないでください。",
           inputSchema: {
             type: "object",
             properties: {},
@@ -114,7 +294,8 @@ class LegalMcpServer {
         },
         {
           name: "get_index_state",
-          description: "法令インデックスの統計情報を取得します。通常、ユーザーへの回答には使用しません。",
+          description:
+            "法令インデックスの統計情報（件数・容量・シャード数）を取得する診断用ツールです。ユーザーへの法的回答には使用しないでください。",
           inputSchema: {
             type: "object",
             properties: {},
@@ -122,11 +303,16 @@ class LegalMcpServer {
         },
         {
           name: "get_raw_json_by_id",
-          description: "指定された法令の未加工のJSONデータを取得します。非常に詳細な構造情報が必要な場合に使用します。",
+          description:
+            "指定された法令の未加工のe-Gov JSON構造を取得します。条・項・号の厳密な階層構造が必要な場合のみ使用してください（データが大きく、大規模法令では省略されている場合があります）。通常はget_law_by_idを優先してください。",
           inputSchema: {
             type: "object",
             properties: {
-              law_id: { type: "string", description: "法令のユニークID。" },
+              law_id: {
+                type: "string",
+                description:
+                  "search_lawsで取得した法令のユニークID（例：'419AC1000000051_20260521_504AC0000000048'）。",
+              },
             },
             required: ["law_id"],
           },
@@ -227,102 +413,106 @@ class LegalMcpServer {
 
   private async handleSearchLaws(args: any) {
     const { query, era, law_type, limit = 5 } = args;
-    logger.info(`Searching for: '${query}' (Era: ${era}, Type: ${law_type}, Limit: ${limit})`);
-
-    const searchBody: any = {
-      query: {
-        bool: {
-          must: [
-            {
-              multi_match: {
-                query: query,
-                fields: [
-                  "meta.LawTitle_Kanji^3",
-                  "meta.LawTitle_Kana",
-                  "meta.LawTitle_Abbrev^2",
-                  "meta.LawNum",
-                  "legal_content.sentence",
-                  "legal_content.article_title",
-                  "legal_content.article_caption",
-                  "legal_content.enact_statement",
-                  "legal_content.appdx_table_title",
-                  "legal_content.fig_struct_title",
-                ],
-                type: "best_fields",
-              },
-            },
-          ],
-          filter: [],
-        },
-      },
-      highlight: {
-        fields: {
-          "legal_content.sentence": {
-            fragment_size: 200,
-            number_of_fragments: 1,
-            no_match_size: 200,
+    const cleanedQuery = typeof query === "string" ? query.trim() : "";
+    if (!cleanedQuery) {
+      return {
+        content: [
+          {
+            type: "text",
+            text: "検索キーワードが空です。日本語の法令用語または法令名を指定してください。",
           },
-          "legal_content.article_title": {
-            fragment_size: 150,
-            number_of_fragments: 1,
-            no_match_size: 150,
-          },
-          "legal_content.article_caption": {
-            fragment_size: 150,
-            number_of_fragments: 1,
-            no_match_size: 150,
-          },
-        },
-        pre_tags: ["<em>"],
-        post_tags: ["</em>"],
-        encoder: "html",
-      },
-    };
-
-    if (era) {
-      searchBody.query.bool.filter.push({ term: { "meta.Era": era } });
+        ],
+      };
     }
-    if (law_type) {
-      searchBody.query.bool.filter.push({ term: { "meta.LawType": law_type } });
-    }
+
+    const normalizedEra = normalizeEra(era);
+    const normalizedLawType = normalizeLawType(law_type);
+    const numericLimit = Number.isFinite(Number(limit)) ? Math.floor(Number(limit)) : 5;
+    const clampedLimit = Math.max(1, Math.min(numericLimit, 20));
+
+    logger.info(
+      `Searching for: '${cleanedQuery}' (Era: ${normalizedEra}, Type: ${normalizedLawType}, Limit: ${clampedLimit})`
+    );
+
+    const searchBody = buildSearchBody(cleanedQuery, normalizedEra, normalizedLawType);
 
     const response = await esClient.search({
       index: INDEX_NAME,
       body: searchBody,
-      size: limit,
+      size: clampedLimit,
     });
 
     const hits = response.hits.hits;
+    const totalRaw: any = response.hits.total;
+    const totalHits =
+      typeof totalRaw === "object" && totalRaw !== null && typeof totalRaw.value === "number"
+        ? totalRaw.value
+        : typeof totalRaw === "number"
+          ? totalRaw
+          : hits.length;
+
     if (hits.length === 0) {
       return {
         content: [{ type: "text", text: "一致する法令が見つかりませんでした。" }],
       };
     }
 
-    const results = hits.map((hit: any) => {
-      const source = hit._source;
+    const results: string[] = [
+      `該当法令: ${totalHits}件（上位${hits.length}件を表示）`,
+    ];
+
+    for (const hit of hits as any[]) {
+      const source = hit._source || {};
       const meta = source.meta || {};
-      const title = meta.LawTitle_Kanji || "名称不明";
+      let title = meta.LawTitle_Kanji || "名称不明";
+      if (meta.LawTitle_Abbrev) {
+        title = `${title} (${meta.LawTitle_Abbrev})`;
+      }
       const lawNum = meta.LawNum || "番号不明";
+      const lawTypeVal = meta.LawType || "不明";
+      const eraDisplay = `${meta.Era || ""} ${meta.Year ?? ""}`.trim() || "不明";
       const lawId = source.law_id;
       const highlight = hit.highlight || {};
 
-      let snippet = "";
-      for (const field of ["legal_content.sentence", "legal_content.article_title", "legal_content.article_caption"]) {
-        if (highlight[field]) {
-          snippet = highlight[field][0].replace(/<em>/g, "").replace(/<\/em>/g, "");
-          break;
+      const headings: string[] = [];
+      for (const field of ["legal_content.article_caption", "legal_content.article_title"]) {
+        const frags: string[] = highlight[field] || [];
+        for (const frag of frags) {
+          const cleaned = stripHighlightTags(frag).trim();
+          if (cleaned && !headings.includes(cleaned)) {
+            headings.push(cleaned);
+          }
         }
       }
 
-      if (!snippet) {
+      const sentenceFrags: string[] = (highlight["legal_content.sentence"] || [])
+        .map((frag: string) => stripHighlightTags(frag).trim())
+        .filter((frag: string) => frag.length > 0);
+
+      let snippet = "";
+      if (sentenceFrags.length > 0) {
+        snippet = sentenceFrags.join(" ... ");
+      } else if (headings.length > 0) {
+        snippet = headings.join(" / ");
+      } else {
         const content = source.legal_content || {};
         const sentence = content.sentence || "";
-        snippet = sentence ? (sentence.substring(0, 200) + "...") : "内容なし";
+        snippet = sentence ? (sentence.substring(0, 300) + "...") : "内容なし";
       }
 
-      return `ID: ${lawId}\nタイトル: ${title}\n法令番号: ${lawNum}\n内容抜粋: ${snippet}\n---`;
-    });
+      const lines = [
+        `ID: ${lawId}`,
+        `タイトル: ${title}`,
+        `法令番号: ${lawNum}`,
+        `種別: ${lawTypeVal} | 制定時期: ${eraDisplay}`,
+      ];
+      if (headings.length > 0 && sentenceFrags.length > 0) {
+        lines.push(`該当見出し: ${headings.join(" / ")}`);
+      }
+      lines.push(`内容抜粋: ${snippet}`);
+      lines.push("---");
+      results.push(lines.join("\n"));
+    }
 
     return {
       content: [{ type: "text", text: results.join("\n\n") }],
@@ -348,16 +538,23 @@ class LegalMcpServer {
       `法令番号: ${meta.LawNum}`,
       `種別: ${meta.LawType}`,
       `制定時期: ${meta.Era} ${meta.Year}`,
-      "\n## 法令内容\n",
     ];
+    if (meta.LawTitle_Abbrev) {
+      output.push(`略称: ${meta.LawTitle_Abbrev}`);
+    }
+    if (meta.LawTitle_Kana) {
+      output.push(`読み: ${meta.LawTitle_Kana}`);
+    }
+    output.push("\n## 法令内容\n");
 
-    for (const field of ["article_title", "article_caption", "sentence", "enact_statement"]) {
+    for (const field of ["article_title", "article_caption", "sentence", "enact_statement", "appdx_table_title"]) {
       if (content[field]) {
         const labels: { [key: string]: string } = {
           article_title: "条文タイトル",
           article_caption: "条文見出し",
           sentence: "本文",
-          enact_statement: "制定文"
+          enact_statement: "制定文",
+          appdx_table_title: "別表タイトル",
         };
         output.push(`### ${labels[field] || field}`);
         output.push(content[field]);

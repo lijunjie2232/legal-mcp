@@ -96,3 +96,48 @@ class TestSearchLaws:
         import inspect
         assert inspect.iscoroutinefunction(search_laws)
         logger.success("test_search_sync_wrapper passed successfully")
+
+    @pytest.mark.asyncio
+    async def test_search_normalizes_japanese_filters(
+        self, mock_es_client, sample_search_response
+    ):
+        """Test that Japanese era and law_type values are normalized to e-Gov keywords."""
+        mock_es_client.search.return_value = sample_search_response
+
+        await search_laws("労働基準法 解雇予告", era="昭和", law_type="法律")
+
+        search_body = mock_es_client.search.call_args[1]["body"]
+        assert search_body["_source"] == {"excludes": ["raw_full_json"]}
+        assert search_body["query"]["bool"]["filter"] == [
+            {"term": {"meta.Era": "Showa"}},
+            {"term": {"meta.LawType": "Act"}},
+        ]
+        should_clauses = search_body["query"]["bool"]["should"]
+        assert any(
+            c.get("wildcard", {}).get("meta.LawTitle_Kanji", {}).get("value")
+            == "*労働基準法*"
+            for c in should_clauses
+        )
+        assert any(
+            c.get("multi_match", {}).get("type") == "phrase"
+            for c in should_clauses
+        )
+
+    @pytest.mark.asyncio
+    async def test_search_empty_query(self, mock_es_client):
+        """Test that an empty or whitespace-only query returns a helpful message without calling ES."""
+        result = await search_laws("   ")
+
+        assert "empty" in result.lower()
+        mock_es_client.search.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_search_clamps_limit(self, mock_es_client, sample_search_response):
+        """Test that limit is clamped to 1..20."""
+        mock_es_client.search.return_value = sample_search_response
+
+        await search_laws("憲法", limit=100)
+        assert mock_es_client.search.call_args[1]["size"] == 20
+
+        await search_laws("憲法", limit=0)
+        assert mock_es_client.search.call_args[1]["size"] == 1
