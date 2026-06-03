@@ -1,0 +1,19 @@
+[package]
+name = "legal-mcp"
+version = "1.0.0"
+edition = "2021"
+description = "Japanese Legal MCP Server in Rust"
+license = "MIT"
+
+[[bin]]
+name = "legal-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rmcp = { version = "3.11", features = ["transport-io"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+schemars = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
